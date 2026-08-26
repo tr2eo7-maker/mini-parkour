@@ -1,0 +1,435 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>협동 점프맵</title>
+<style>
+  html, body { margin: 0; padding: 0; overflow: hidden; background: #1b2838; height: 100%; }
+  canvas { display: block; margin: 0 auto; background: #87ceeb; }
+  #wrap { width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; }
+  #ui {
+    position: fixed; top: 0; left: 0; width: 100%; height: 100%;
+    pointer-events: none; font-family: -apple-system, "Apple SD Gothic Neo", sans-serif;
+    color: white; text-shadow: 0 1px 4px rgba(0,0,0,0.6);
+  }
+  #hud {
+    position: absolute; top: 16px; left: 50%; transform: translateX(-50%);
+    font-size: 20px; font-weight: 600; text-align: center;
+  }
+  #hud .sub { font-size: 13px; font-weight: 400; opacity: 0.9; margin-top: 3px; }
+  #center-msg {
+    position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+    text-align: center; pointer-events: auto;
+  }
+  #start-msg h1 { font-size: 30px; margin: 0 0 10px; }
+  #start-msg p { font-size: 15px; margin: 4px 0; opacity: 0.9; }
+  #start-btn, #restart-btn {
+    pointer-events: auto; margin-top: 16px; padding: 12px 28px; font-size: 16px;
+    border: none; border-radius: 8px; background: #2f7cf6; color: white;
+    cursor: pointer; font-weight: 600;
+  }
+  #win-msg { display: none; }
+  #win-msg h1 { font-size: 36px; margin: 0 0 6px; color: #ffd54a; }
+  #fall-flash {
+    position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+    background: rgba(255,0,0,0.2); opacity: 0; transition: opacity 0.15s; pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="960" height="540"></canvas></div>
+<div id="ui">
+  <div id="hud">
+    <div id="timer">00.0s</div>
+    <div class="sub" id="status-label">체크포인트: 시작</div>
+    <div class="sub" id="player-count">1명 접속</div>
+  </div>
+  <div id="fall-flash"></div>
+  <div id="center-msg">
+    <div id="start-msg">
+      <h1>협동 점프맵</h1>
+      <p>A/D 이동 · W 또는 스페이스 점프</p>
+      <p>가운데 스위치는 <b>밟고 있는 동안만</b> 승강 발판이 올라가 — 한 명이 버튼을 밟고, 한 명이 타고 건너야 해</p>
+      <p>둘 다 깃발에 도착해야 클리어</p>
+      <button id="start-btn">클릭해서 시작</button>
+    </div>
+    <div id="win-msg">
+      <h1>클리어!</h1>
+      <p id="win-time"></p>
+      <button id="restart-btn">다시 하기</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  const canvas = document.getElementById("game");
+  const ctx = canvas.getContext("2d");
+  const W = canvas.width, H = canvas.height;
+
+  const GRAVITY = 1500;
+  const JUMP_VEL = 620;
+  const MOVE_SPEED = 260;
+  const PLAYER_W = 28, PLAYER_H = 42;
+  const DEATH_Y = H + 80;
+
+  // ---------- World ----------
+  const platforms = [
+    { x: 0,   y: 460, w: 260, h: 80, color: "#4a7fd6" },   // start
+    { x: 340, y: 460, w: 140, h: 80, color: "#4a7fd6" },   // switch platform
+    { x: 680, y: 300, w: 220, h: 240, color: "#39c26b" },  // far / goal platform
+  ];
+
+  const groundGaps = [[260, 340], [480, 680]]; // for drawing the void only
+
+  const switchPad = { x: 380, y: 440, w: 60, h: 20 };
+  let switchHeld = false;
+
+  const elevator = {
+    x: 520, y: 460, w: 80, h: 20,
+    minY: 300, maxY: 460, speed: 90, // px/s while rising
+    prevY: 460
+  };
+
+  const goalZone = { x: 800, y: 220, w: 90, h: 80 };
+  const flagPole = { x: 850, y: 220, w: 6, h: 80 };
+
+  const checkpoints = [
+    { x: 40, y: 400 },
+    { x: 380, y: 400 },
+    { x: 780, y: 240 }
+  ];
+
+  // ---------- Player ----------
+  function makePlayer() {
+    return {
+      x: 40, y: 400, vx: 0, vy: 0,
+      grounded: false, standingOnElevator: false,
+      color: "#3b82f6", cpIndex: 0
+    };
+  }
+  const player = makePlayer();
+
+  const keys = {};
+  const KEY_ALIASES = { KeyA: "a", KeyD: "d", KeyW: "w", Space: "space", ArrowLeft: "a", ArrowRight: "d", ArrowUp: "w" };
+  function normalizeKey(e) {
+    if (KEY_ALIASES[e.code]) return KEY_ALIASES[e.code];
+    const k = (e.key || "").toLowerCase();
+    return k === " " ? "space" : k;
+  }
+  addEventListener("keydown", e => { keys[normalizeKey(e)] = true; if (e.code === "Space") e.preventDefault(); });
+  addEventListener("keyup", e => { keys[normalizeKey(e)] = false; });
+
+  // ---------- Multiplayer ----------
+  let ws = null;
+  let lastSendTime = 0;
+  const remotePlayers = {}; // id -> { x, y, tx, ty, color }
+  const playerCountEl = document.getElementById("player-count");
+
+  function updatePlayerCount() {
+    playerCountEl.textContent = `${Object.keys(remotePlayers).length + 1}명 접속`;
+  }
+
+  function connectMultiplayer() {
+    if (location.protocol === "file:") return; // no server behind a local file
+    try {
+      const proto = location.protocol === "https:" ? "wss://" : "ws://";
+      ws = new WebSocket(proto + location.host);
+      ws.onmessage = ev => {
+        let msg;
+        try { msg = JSON.parse(ev.data); } catch (e) { return; }
+        if (msg.type === "welcome") {
+          player.color = "#" + msg.color.toString(16).padStart(6, "0");
+          for (const p of msg.players) addOrUpdateRemote(p);
+          updatePlayerCount();
+        } else if (msg.type === "join") {
+          addOrUpdateRemote(msg);
+          updatePlayerCount();
+        } else if (msg.type === "state") {
+          addOrUpdateRemote(msg);
+        } else if (msg.type === "leave") {
+          delete remotePlayers[msg.id];
+          updatePlayerCount();
+        }
+      };
+      ws.onerror = () => {};
+    } catch (e) {}
+  }
+
+  function addOrUpdateRemote(p) {
+    let r = remotePlayers[p.id];
+    if (!r) {
+      r = { x: p.x, y: p.y, tx: p.x, ty: p.y, color: "#" + (p.color || 0xaaaaaa).toString(16).padStart(6, "0") };
+      remotePlayers[p.id] = r;
+    }
+    r.tx = p.x; r.ty = p.y;
+  }
+
+  function sendState(t) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    if (t - lastSendTime < 0.07) return;
+    lastSendTime = t;
+    ws.send(JSON.stringify({ type: "state", x: player.x, y: player.y }));
+  }
+
+  function updateRemotePlayers(dt) {
+    const lerpT = Math.min(1, dt * 12);
+    for (const id in remotePlayers) {
+      const r = remotePlayers[id];
+      r.x += (r.tx - r.x) * lerpT;
+      r.y += (r.ty - r.y) * lerpT;
+    }
+  }
+
+  function allPlayerFeet() {
+    // local exact + remote latest known, as {x, feetY, w}
+    const list = [{ x: player.x, feetY: player.y + PLAYER_H, w: PLAYER_W }];
+    for (const id in remotePlayers) {
+      const r = remotePlayers[id];
+      list.push({ x: r.x, feetY: r.y + PLAYER_H, w: PLAYER_W });
+    }
+    return list;
+  }
+
+  // ---------- Physics helpers ----------
+  function rectsOverlapX(ax, aw, bx, bw) {
+    return ax < bx + bw && ax + aw > bx;
+  }
+
+  function isOnPad(feet) {
+    const surfaceY = platforms[1].y; // the platform the switch sits on
+    for (const f of feet) {
+      if (rectsOverlapX(f.x, f.w, switchPad.x, switchPad.w) &&
+          Math.abs(f.feetY - surfaceY) < 6) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function findGroundTop(px, feetY, prevFeetY, halfW) {
+    // returns {top, isElevator} of the highest valid support under the player
+    let best = null;
+    for (const p of platforms) {
+      if (px + halfW <= p.x || px - halfW >= p.x + p.w) continue;
+      const top = p.y;
+      if (prevFeetY <= top + 1 && feetY >= top - 0.5) {
+        if (best === null || top < best.top) best = { top, isElevator: false };
+      }
+    }
+    const e = elevator;
+    if (px + halfW > e.x && px - halfW < e.x + e.w) {
+      const top = e.y;
+      if (prevFeetY <= top + 1 && feetY >= top - 0.5) {
+        if (best === null || top < best.top) best = { top, isElevator: true };
+      }
+    }
+    return best;
+  }
+
+  function checkpointTouch() {
+    for (let i = checkpoints.length - 1; i >= 0; i--) {
+      const c = checkpoints[i];
+      if (Math.abs(player.x - c.x) < 60 && Math.abs(player.y - c.y) < 60) {
+        if (i > player.cpIndex) {
+          player.cpIndex = i;
+          statusLabel.textContent = i === checkpoints.length - 1 ? "체크포인트: 도착 지점" : `체크포인트 ${i + 1} / ${checkpoints.length}`;
+        }
+        break;
+      }
+    }
+  }
+
+  function respawn() {
+    const c = checkpoints[player.cpIndex];
+    player.x = c.x; player.y = c.y;
+    player.vx = 0; player.vy = 0;
+    fallFlash.style.opacity = 1;
+    setTimeout(() => fallFlash.style.opacity = 0, 150);
+  }
+
+  // ---------- Game state ----------
+  let gameStarted = false;
+  let gameWon = false;
+  let startTime = 0;
+  let elapsed = 0;
+
+  const timerEl = document.getElementById("timer");
+  const statusLabel = document.getElementById("status-label");
+  const fallFlash = document.getElementById("fall-flash");
+
+  document.getElementById("start-btn").addEventListener("click", startGame);
+  document.getElementById("restart-btn").addEventListener("click", () => location.reload());
+
+  function startGame() {
+    document.getElementById("start-msg").style.display = "none";
+    gameStarted = true;
+    startTime = performance.now();
+    connectMultiplayer();
+  }
+
+  function playerInGoal(x, y) {
+    return x + PLAYER_W > goalZone.x && x < goalZone.x + goalZone.w &&
+           y + PLAYER_H > goalZone.y && y < goalZone.y + goalZone.h + 40;
+  }
+
+  function winGame() {
+    gameWon = true;
+    elapsed = (performance.now() - startTime) / 1000;
+    document.getElementById("win-msg").style.display = "block";
+    document.getElementById("win-time").textContent = `클리어 시간: ${elapsed.toFixed(1)}초`;
+  }
+
+  function update(dt, t) {
+    // elevator: rises only while switch held, never falls back (ratchet)
+    const feet = allPlayerFeet();
+    switchHeld = isOnPad(feet);
+    elevator.prevY = elevator.y;
+    if (switchHeld && elevator.y > elevator.minY) {
+      elevator.y = Math.max(elevator.minY, elevator.y - elevator.speed * dt);
+    }
+    const elevatorDelta = elevator.y - elevator.prevY;
+
+    // input
+    let mx = 0;
+    if (keys["a"]) mx -= 1;
+    if (keys["d"]) mx += 1;
+    player.vx = mx * MOVE_SPEED;
+    player.x += player.vx * dt;
+    player.x = Math.max(PLAYER_W / 2, Math.min(W - PLAYER_W / 2, player.x));
+
+    // carry with elevator if standing on it
+    if (player.standingOnElevator) player.y += elevatorDelta;
+
+    const prevFeetY = player.y + PLAYER_H;
+    player.vy += GRAVITY * dt;
+    if (keys["w"] || keys["space"]) {
+      if (player.grounded) {
+        player.vy = -JUMP_VEL;
+        player.grounded = false;
+      }
+    }
+    player.y += player.vy * dt;
+    const feetY = player.y + PLAYER_H;
+
+    const support = findGroundTop(player.x, feetY, prevFeetY, PLAYER_W / 2);
+    if (support && player.vy >= 0) {
+      player.y = support.top - PLAYER_H;
+      player.vy = 0;
+      player.grounded = true;
+      player.standingOnElevator = support.isElevator;
+    } else {
+      player.grounded = false;
+      player.standingOnElevator = false;
+    }
+
+    checkpointTouch();
+
+    if (player.y > DEATH_Y) respawn();
+
+    if (!gameWon && playerInGoal(player.x, player.y)) {
+      const allAtGoal = Object.keys(remotePlayers).length === 0 ||
+        Object.values(remotePlayers).every(r => playerInGoal(r.x, r.y));
+      if (allAtGoal) winGame();
+    }
+
+    sendState(t);
+    updateRemotePlayers(dt);
+  }
+
+  // ---------- Rendering ----------
+  function drawRoundedPlayer(x, y, color) {
+    ctx.fillStyle = color;
+    const r = PLAYER_W / 2;
+    ctx.beginPath();
+    ctx.moveTo(x - r, y + PLAYER_H - r);
+    ctx.arcTo(x - r, y, x, y, r);
+    ctx.arcTo(x + r, y, x + r, y + PLAYER_H - r, r);
+    ctx.arcTo(x + r, y + PLAYER_H, x, y + PLAYER_H, r);
+    ctx.arcTo(x - r, y + PLAYER_H, x - r, y + PLAYER_H - r, r);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = "#fff";
+    ctx.beginPath();
+    ctx.arc(x - 6, y + 14, 3.5, 0, Math.PI * 2);
+    ctx.arc(x + 6, y + 14, 3.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function render() {
+    ctx.clearRect(0, 0, W, H);
+
+    // sky gradient
+    const grad = ctx.createLinearGradient(0, 0, 0, H);
+    grad.addColorStop(0, "#8ec9f0");
+    grad.addColorStop(1, "#c9ecff");
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, W, H);
+
+    // void under gaps
+    ctx.fillStyle = "#0e1620";
+    for (const [gx0, gx1] of groundGaps) {
+      ctx.fillRect(gx0, 460, gx1 - gx0, H - 460);
+    }
+
+    // platforms
+    for (const p of platforms) {
+      ctx.fillStyle = p.color;
+      ctx.fillRect(p.x, p.y, p.w, H - p.y);
+      ctx.fillStyle = "rgba(255,255,255,0.15)";
+      ctx.fillRect(p.x, p.y, p.w, 6);
+    }
+
+    // elevator
+    ctx.fillStyle = switchHeld ? "#ffb84d" : "#e0703c";
+    ctx.fillRect(elevator.x, elevator.y, elevator.w, elevator.h);
+
+    // switch pad
+    ctx.fillStyle = switchHeld ? "#ffd54a" : "#caa23a";
+    ctx.fillRect(switchPad.x, switchPad.y, switchPad.w, switchPad.h);
+    ctx.fillStyle = "rgba(0,0,0,0.3)";
+    ctx.font = "11px sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("SWITCH", switchPad.x + switchPad.w / 2, switchPad.y - 6);
+
+    // flag / goal
+    ctx.fillStyle = "#cccccc";
+    ctx.fillRect(flagPole.x, flagPole.y, flagPole.w, flagPole.h);
+    ctx.fillStyle = "#ffd54a";
+    ctx.beginPath();
+    ctx.moveTo(flagPole.x + flagPole.w, flagPole.y);
+    ctx.lineTo(flagPole.x + flagPole.w + 26, flagPole.y + 10);
+    ctx.lineTo(flagPole.x + flagPole.w, flagPole.y + 20);
+    ctx.closePath();
+    ctx.fill();
+
+    // remote players
+    for (const id in remotePlayers) {
+      const r = remotePlayers[id];
+      drawRoundedPlayer(r.x, r.y, r.color);
+    }
+    // local player
+    drawRoundedPlayer(player.x, player.y, player.color);
+  }
+
+  // ---------- Loop ----------
+  let lastTime = performance.now();
+  function loop() {
+    requestAnimationFrame(loop);
+    const now = performance.now();
+    const dt = Math.min((now - lastTime) / 1000, 0.05);
+    lastTime = now;
+    const t = now / 1000;
+
+    if (gameStarted && !gameWon) {
+      update(dt, t);
+      elapsed = (now - startTime) / 1000;
+      timerEl.textContent = `${elapsed.toFixed(1)}s`;
+    }
+    render();
+  }
+  loop();
+})();
+</script>
+</body>
+</html>

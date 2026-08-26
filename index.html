@@ -28,6 +28,21 @@
     border: none; border-radius: 8px; background: #2f7cf6; color: white;
     cursor: pointer; font-weight: 600;
   }
+  #start-btn:disabled { background: #4a5568; cursor: not-allowed; opacity: 0.6; }
+  #char-options { display: flex; gap: 16px; justify-content: center; margin: 14px 0; }
+  .char-btn {
+    pointer-events: auto; width: 120px; padding: 12px 8px 10px; border-radius: 12px;
+    border: 3px solid rgba(255,255,255,0.25); background: rgba(255,255,255,0.08);
+    color: white; cursor: pointer; display: flex; flex-direction: column; align-items: center; gap: 6px;
+    transition: border-color 0.15s, background 0.15s;
+  }
+  .char-btn img { height: 92px; image-rendering: pixelated; }
+  .char-btn .char-name { font-size: 14px; font-weight: 600; }
+  .char-btn .char-status { font-size: 11px; opacity: 0.75; min-height: 14px; }
+  .char-btn:hover:not(:disabled) { border-color: rgba(255,255,255,0.6); background: rgba(255,255,255,0.16); }
+  .char-btn.selected { border-color: #2f7cf6; background: rgba(47,124,246,0.25); }
+  .char-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+  #full-msg { display: none; color: #ff8a8a; font-weight: 600; }
   #win-msg { display: none; }
   #win-msg h1 { font-size: 36px; margin: 0 0 6px; color: #ffd54a; }
   #fall-flash {
@@ -48,10 +63,24 @@
   <div id="center-msg">
     <div id="start-msg">
       <h1>협동 점프맵</h1>
+      <p>캐릭터를 선택해줘</p>
+      <div id="char-options">
+        <button class="char-btn" data-character="boy">
+          <img src="assets/boy_front.png" alt="남자아이">
+          <span class="char-name">남자아이</span>
+          <span class="char-status"></span>
+        </button>
+        <button class="char-btn" data-character="girl">
+          <img src="assets/girl_front.png" alt="여자아이">
+          <span class="char-name">여자아이</span>
+          <span class="char-status"></span>
+        </button>
+      </div>
       <p>A/D 이동 · W 또는 스페이스 점프</p>
       <p>가운데 스위치는 <b>밟고 있는 동안만</b> 승강 발판이 올라가 — 한 명이 버튼을 밟고, 한 명이 타고 건너야 해</p>
       <p>둘 다 깃발에 도착해야 클리어</p>
-      <button id="start-btn">클릭해서 시작</button>
+      <button id="start-btn" disabled>시작하기</button>
+      <p id="full-msg">정원이 찼어 (최대 2명) — 나중에 다시 시도해줘</p>
     </div>
     <div id="win-msg">
       <h1>클리어!</h1>
@@ -72,12 +101,33 @@
   const MOVE_SPEED = 260;
   const PLAYER_W = 28, PLAYER_H = 42;
   const DEATH_Y = H + 80;
+  const TILE_PX = 40;
+  const WALK_FRAME_TIME = 0.12;
+
+  ctx.imageSmoothingEnabled = false;
+
+  // ---------- Assets ----------
+  function img(name) {
+    const im = new Image();
+    im.src = "assets/" + name + ".png";
+    return im;
+  }
+  const SPRITES = {
+    boy: { front: img("boy_front"), back: img("boy_back"), right: [img("boy_right_a"), img("boy_right_b")], left: [img("boy_left_a"), img("boy_left_b")] },
+    girl: { front: img("girl_front"), back: img("girl_back"), right: [img("girl_right_a"), img("girl_right_b")], left: [img("girl_left_a"), img("girl_left_b")] }
+  };
+  const TILE_TOP = img("tile_top");
+  const TILE_FILL = img("tile_fill");
+  const ELEVATOR_IMG = img("elevator");
+  const SWITCH_IMG = img("switch");
+  const FLAG_IMG = img("flag");
+  const SKY_IMG = img("sky");
 
   // ---------- World ----------
   const platforms = [
-    { x: 0,   y: 460, w: 260, h: 80, color: "#4a7fd6" },   // start
-    { x: 340, y: 460, w: 140, h: 80, color: "#4a7fd6" },   // switch platform
-    { x: 680, y: 300, w: 220, h: 240, color: "#39c26b" },  // far / goal platform
+    { x: 0,   y: 460, w: 260, h: 80 },   // start
+    { x: 340, y: 460, w: 140, h: 80 },   // switch platform
+    { x: 680, y: 300, w: 220, h: 240 },  // far / goal platform
   ];
 
   const groundGaps = [[260, 340], [480, 680]]; // for drawing the void only
@@ -92,7 +142,6 @@
   };
 
   const goalZone = { x: 800, y: 220, w: 90, h: 80 };
-  const flagPole = { x: 850, y: 220, w: 6, h: 80 };
 
   const checkpoints = [
     { x: 40, y: 400 },
@@ -105,7 +154,8 @@
     return {
       x: 40, y: 400, vx: 0, vy: 0,
       grounded: false, standingOnElevator: false,
-      color: "#3b82f6", cpIndex: 0
+      character: null, facing: "right", animTimer: 0, animFrame: 0,
+      cpIndex: 0
     };
   }
   const player = makePlayer();
@@ -120,18 +170,23 @@
   addEventListener("keydown", e => { keys[normalizeKey(e)] = true; if (e.code === "Space") e.preventDefault(); });
   addEventListener("keyup", e => { keys[normalizeKey(e)] = false; });
 
-  // ---------- Multiplayer ----------
+  // ---------- Multiplayer & character picking ----------
   let ws = null;
+  let myId = -1; // sentinel that never matches a real id or the default null slot
   let lastSendTime = 0;
-  const remotePlayers = {}; // id -> { x, y, tx, ty, color }
+  const remotePlayers = {}; // id -> { x, y, tx, ty, character, facing, animTimer, animFrame }
+  let characters = { boy: null, girl: null }; // character -> id
   const playerCountEl = document.getElementById("player-count");
+  const startBtn = document.getElementById("start-btn");
+  const fullMsg = document.getElementById("full-msg");
+  const charButtons = Array.from(document.querySelectorAll(".char-btn"));
 
   function updatePlayerCount() {
     playerCountEl.textContent = `${Object.keys(remotePlayers).length + 1}명 접속`;
   }
 
   function connectMultiplayer() {
-    if (location.protocol === "file:") return; // no server behind a local file
+    if (location.protocol === "file:") return; // no server behind a local file, offline solo mode
     try {
       const proto = location.protocol === "https:" ? "wss://" : "ws://";
       ws = new WebSocket(proto + location.host);
@@ -139,9 +194,11 @@
         let msg;
         try { msg = JSON.parse(ev.data); } catch (e) { return; }
         if (msg.type === "welcome") {
-          player.color = "#" + msg.color.toString(16).padStart(6, "0");
+          myId = msg.id;
           for (const p of msg.players) addOrUpdateRemote(p);
+          characters = msg.characters;
           updatePlayerCount();
+          refreshPickerUI();
         } else if (msg.type === "join") {
           addOrUpdateRemote(msg);
           updatePlayerCount();
@@ -150,6 +207,18 @@
         } else if (msg.type === "leave") {
           delete remotePlayers[msg.id];
           updatePlayerCount();
+        } else if (msg.type === "characters") {
+          characters = msg.characters;
+          for (const c of ["boy", "girl"]) {
+            const id = characters[c];
+            if (id != null && remotePlayers[id]) remotePlayers[id].character = c;
+          }
+          refreshPickerUI();
+        } else if (msg.type === "pick_result" && !msg.ok) {
+          refreshPickerUI();
+        } else if (msg.type === "full") {
+          fullMsg.style.display = "block";
+          charButtons.forEach(b => b.disabled = true);
         }
       };
       ws.onerror = () => {};
@@ -159,11 +228,52 @@
   function addOrUpdateRemote(p) {
     let r = remotePlayers[p.id];
     if (!r) {
-      r = { x: p.x, y: p.y, tx: p.x, ty: p.y, color: "#" + (p.color || 0xaaaaaa).toString(16).padStart(6, "0") };
+      r = { x: p.x, y: p.y, tx: p.x, ty: p.y, character: p.character || null, facing: "right", animTimer: 0, animFrame: 0 };
       remotePlayers[p.id] = r;
     }
     r.tx = p.x; r.ty = p.y;
+    if (p.character) r.character = p.character;
   }
+
+  function myCharacter() {
+    if (characters.boy === myId) return "boy";
+    if (characters.girl === myId) return "girl";
+    return null;
+  }
+
+  function pickCharacter(character) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "pick", character }));
+    } else {
+      // offline solo mode: no server, just pick locally
+      characters = { boy: character === "boy" ? "me" : null, girl: character === "girl" ? "me" : null };
+      myId = "me";
+      refreshPickerUI();
+    }
+  }
+
+  function refreshPickerUI() {
+    const mine = myCharacter();
+    for (const btn of charButtons) {
+      const c = btn.dataset.character;
+      const takenBy = characters[c];
+      const statusEl = btn.querySelector(".char-status");
+      btn.classList.toggle("selected", takenBy === myId);
+      if (takenBy != null && takenBy !== myId) {
+        btn.disabled = true;
+        statusEl.textContent = "상대가 선택함";
+      } else {
+        btn.disabled = false;
+        statusEl.textContent = takenBy === myId ? "선택됨" : "";
+      }
+    }
+    startBtn.disabled = !mine;
+    if (mine) player.character = mine;
+  }
+
+  charButtons.forEach(btn => {
+    btn.addEventListener("click", () => pickCharacter(btn.dataset.character));
+  });
 
   function sendState(t) {
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
@@ -176,7 +286,16 @@
     const lerpT = Math.min(1, dt * 12);
     for (const id in remotePlayers) {
       const r = remotePlayers[id];
-      r.x += (r.tx - r.x) * lerpT;
+      const dx = r.tx - r.x;
+      if (Math.abs(dx) > 2) r.facing = dx > 0 ? "right" : "left";
+      if (Math.abs(r.tx - r.x) > 1 || Math.abs(r.ty - r.y) > 1) {
+        r.animTimer += dt;
+        if (r.animTimer >= WALK_FRAME_TIME) { r.animTimer = 0; r.animFrame = 1 - r.animFrame; }
+        r.moving = true;
+      } else {
+        r.moving = false;
+      }
+      r.x += dx * lerpT;
       r.y += (r.ty - r.y) * lerpT;
     }
   }
@@ -262,10 +381,10 @@
   document.getElementById("restart-btn").addEventListener("click", () => location.reload());
 
   function startGame() {
+    if (!player.character) return;
     document.getElementById("start-msg").style.display = "none";
     gameStarted = true;
     startTime = performance.now();
-    connectMultiplayer();
   }
 
   function playerInGoal(x, y) {
@@ -297,6 +416,14 @@
     player.vx = mx * MOVE_SPEED;
     player.x += player.vx * dt;
     player.x = Math.max(PLAYER_W / 2, Math.min(W - PLAYER_W / 2, player.x));
+
+    if (mx !== 0) {
+      player.facing = mx > 0 ? "right" : "left";
+      player.animTimer += dt;
+      if (player.animTimer >= WALK_FRAME_TIME) { player.animTimer = 0; player.animFrame = 1 - player.animFrame; }
+    } else {
+      player.animTimer = 0;
+    }
 
     // carry with elevator if standing on it
     if (player.standingOnElevator) player.y += elevatorDelta;
@@ -338,33 +465,47 @@
   }
 
   // ---------- Rendering ----------
-  function drawRoundedPlayer(x, y, color) {
-    ctx.fillStyle = color;
-    const r = PLAYER_W / 2;
+  function drawTiledPlatform(p) {
+    ctx.save();
     ctx.beginPath();
-    ctx.moveTo(x - r, y + PLAYER_H - r);
-    ctx.arcTo(x - r, y, x, y, r);
-    ctx.arcTo(x + r, y, x + r, y + PLAYER_H - r, r);
-    ctx.arcTo(x + r, y + PLAYER_H, x, y + PLAYER_H, r);
-    ctx.arcTo(x - r, y + PLAYER_H, x - r, y + PLAYER_H - r, r);
-    ctx.closePath();
-    ctx.fill();
-    ctx.fillStyle = "#fff";
-    ctx.beginPath();
-    ctx.arc(x - 6, y + 14, 3.5, 0, Math.PI * 2);
-    ctx.arc(x + 6, y + 14, 3.5, 0, Math.PI * 2);
-    ctx.fill();
+    ctx.rect(p.x, p.y, p.w, H - p.y);
+    ctx.clip();
+    const cols = Math.ceil(p.w / TILE_PX) + 1;
+    const rows = Math.ceil((H - p.y) / TILE_PX);
+    for (let c = 0; c < cols; c++) {
+      ctx.drawImage(TILE_TOP, p.x + c * TILE_PX, p.y, TILE_PX, TILE_PX);
+    }
+    for (let row = 1; row < rows; row++) {
+      for (let c = 0; c < cols; c++) {
+        ctx.drawImage(TILE_FILL, p.x + c * TILE_PX, p.y + row * TILE_PX, TILE_PX, TILE_PX);
+      }
+    }
+    ctx.restore();
+  }
+
+  function spriteFor(character, facing, moving, animFrame) {
+    const set = SPRITES[character || "boy"];
+    if (!moving) return set.front;
+    const dir = facing === "left" ? set.left : set.right;
+    return dir[animFrame];
+  }
+
+  function drawCharacter(x, y, character, facing, moving, animFrame) {
+    const spr = spriteFor(character, facing, moving, animFrame);
+    if (!spr || !spr.complete || spr.naturalWidth === 0) return;
+    const dw = spr.naturalWidth, dh = spr.naturalHeight;
+    ctx.drawImage(spr, x - dw / 2, y + PLAYER_H - dh, dw, dh);
   }
 
   function render() {
     ctx.clearRect(0, 0, W, H);
 
-    // sky gradient
-    const grad = ctx.createLinearGradient(0, 0, 0, H);
-    grad.addColorStop(0, "#8ec9f0");
-    grad.addColorStop(1, "#c9ecff");
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, W, H);
+    if (SKY_IMG.complete && SKY_IMG.naturalWidth > 0) {
+      ctx.drawImage(SKY_IMG, 0, 0, W, H);
+    } else {
+      ctx.fillStyle = "#bfe3f5";
+      ctx.fillRect(0, 0, W, H);
+    }
 
     // void under gaps
     ctx.fillStyle = "#0e1620";
@@ -373,44 +514,31 @@
     }
 
     // platforms
-    for (const p of platforms) {
-      ctx.fillStyle = p.color;
-      ctx.fillRect(p.x, p.y, p.w, H - p.y);
-      ctx.fillStyle = "rgba(255,255,255,0.15)";
-      ctx.fillRect(p.x, p.y, p.w, 6);
-    }
+    for (const p of platforms) drawTiledPlatform(p);
 
     // elevator
-    ctx.fillStyle = switchHeld ? "#ffb84d" : "#e0703c";
-    ctx.fillRect(elevator.x, elevator.y, elevator.w, elevator.h);
+    ctx.drawImage(ELEVATOR_IMG, elevator.x, elevator.y, elevator.w, elevator.h);
 
     // switch pad
-    ctx.fillStyle = switchHeld ? "#ffd54a" : "#caa23a";
-    ctx.fillRect(switchPad.x, switchPad.y, switchPad.w, switchPad.h);
-    ctx.fillStyle = "rgba(0,0,0,0.3)";
-    ctx.font = "11px sans-serif";
-    ctx.textAlign = "center";
-    ctx.fillText("SWITCH", switchPad.x + switchPad.w / 2, switchPad.y - 6);
+    ctx.globalAlpha = switchHeld ? 1 : 0.7;
+    ctx.drawImage(SWITCH_IMG, switchPad.x, switchPad.y - 6, switchPad.w, switchPad.h + 6);
+    ctx.globalAlpha = 1;
 
     // flag / goal
-    ctx.fillStyle = "#cccccc";
-    ctx.fillRect(flagPole.x, flagPole.y, flagPole.w, flagPole.h);
-    ctx.fillStyle = "#ffd54a";
-    ctx.beginPath();
-    ctx.moveTo(flagPole.x + flagPole.w, flagPole.y);
-    ctx.lineTo(flagPole.x + flagPole.w + 26, flagPole.y + 10);
-    ctx.lineTo(flagPole.x + flagPole.w, flagPole.y + 20);
-    ctx.closePath();
-    ctx.fill();
+    const flagH = 130, flagW = flagH * (FLAG_IMG.naturalWidth / FLAG_IMG.naturalHeight || 0.78);
+    ctx.drawImage(FLAG_IMG, goalZone.x + goalZone.w / 2 - flagW / 2, 300 - flagH, flagW, flagH);
 
     // remote players
     for (const id in remotePlayers) {
       const r = remotePlayers[id];
-      drawRoundedPlayer(r.x, r.y, r.color);
+      drawCharacter(r.x, r.y, r.character, r.facing, r.moving, r.animFrame);
     }
     // local player
-    drawRoundedPlayer(player.x, player.y, player.color);
+    drawCharacter(player.x, player.y, player.character, player.facing, player.vx !== 0, player.animFrame);
   }
+
+  refreshPickerUI();
+  connectMultiplayer();
 
   // ---------- Loop ----------
   let lastTime = performance.now();

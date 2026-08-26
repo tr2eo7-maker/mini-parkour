@@ -66,12 +66,12 @@
       <p>캐릭터를 선택해줘</p>
       <div id="char-options">
         <button class="char-btn" data-character="boy">
-          <img src="assets/boy_front.png" alt="남자아이">
+          <img src="assets/boy_idle.png" alt="남자아이">
           <span class="char-name">남자아이</span>
           <span class="char-status"></span>
         </button>
         <button class="char-btn" data-character="girl">
-          <img src="assets/girl_front.png" alt="여자아이">
+          <img src="assets/girl_idle.png" alt="여자아이">
           <span class="char-name">여자아이</span>
           <span class="char-status"></span>
         </button>
@@ -112,14 +112,21 @@
     im.src = "assets/" + name + ".png";
     return im;
   }
-  const SPRITES = {
-    boy: { front: img("boy_front"), back: img("boy_back"), right: [img("boy_right_a"), img("boy_right_b")], left: [img("boy_left_a"), img("boy_left_b")] },
-    girl: { front: img("girl_front"), back: img("girl_back"), right: [img("girl_right_a"), img("girl_right_b")], left: [img("girl_left_a"), img("girl_left_b")] }
-  };
-  const TILE_TOP = img("tile_top");
-  const TILE_FILL = img("tile_fill");
+  function charSet(p) {
+    return {
+      idle: img(p + "_idle"),
+      walk: [img(p + "_walk1"), img(p + "_walk2"), img(p + "_walk3"), img(p + "_walk4")],
+      jump: img(p + "_jump"),
+      fall: img(p + "_fall"),
+      victory: img(p + "_victory")
+    };
+  }
+  const SPRITES = { boy: charSet("boy"), girl: charSet("girl") };
+  const GRASS_IMG = img("grass");
+  const DIRT_IMG = img("dirt");
   const ELEVATOR_IMG = img("elevator");
-  const SWITCH_IMG = img("switch");
+  const SWITCH_OFF_IMG = img("switch_off");
+  const SWITCH_ON_IMG = img("switch_on");
   const FLAG_IMG = img("flag");
   const SKY_IMG = img("sky");
 
@@ -228,11 +235,13 @@
   function addOrUpdateRemote(p) {
     let r = remotePlayers[p.id];
     if (!r) {
-      r = { x: p.x, y: p.y, tx: p.x, ty: p.y, character: p.character || null, facing: "right", animTimer: 0, animFrame: 0 };
+      r = { x: p.x, y: p.y, tx: p.x, ty: p.y, character: p.character || null, facing: "right", anim: "idle", animTimer: 0, animFrame: 0 };
       remotePlayers[p.id] = r;
     }
     r.tx = p.x; r.ty = p.y;
     if (p.character) r.character = p.character;
+    if (p.facing) r.facing = p.facing;
+    if (p.anim) r.anim = p.anim;
   }
 
   function myCharacter() {
@@ -275,27 +284,30 @@
     btn.addEventListener("click", () => pickCharacter(btn.dataset.character));
   });
 
+  function localAnim() {
+    if (gameWon) return "victory";
+    if (!player.grounded) return player.vy < 0 ? "jump" : "fall";
+    return player.vx !== 0 ? "walk" : "idle";
+  }
+
   function sendState(t) {
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
     if (t - lastSendTime < 0.07) return;
     lastSendTime = t;
-    ws.send(JSON.stringify({ type: "state", x: player.x, y: player.y }));
+    ws.send(JSON.stringify({ type: "state", x: player.x, y: player.y, facing: player.facing, anim: localAnim() }));
   }
 
   function updateRemotePlayers(dt) {
     const lerpT = Math.min(1, dt * 12);
     for (const id in remotePlayers) {
       const r = remotePlayers[id];
-      const dx = r.tx - r.x;
-      if (Math.abs(dx) > 2) r.facing = dx > 0 ? "right" : "left";
-      if (Math.abs(r.tx - r.x) > 1 || Math.abs(r.ty - r.y) > 1) {
+      if (r.anim === "walk") {
         r.animTimer += dt;
-        if (r.animTimer >= WALK_FRAME_TIME) { r.animTimer = 0; r.animFrame = 1 - r.animFrame; }
-        r.moving = true;
+        if (r.animTimer >= WALK_FRAME_TIME) { r.animTimer = 0; r.animFrame = (r.animFrame + 1) % 4; }
       } else {
-        r.moving = false;
+        r.animTimer = 0;
       }
-      r.x += dx * lerpT;
+      r.x += (r.tx - r.x) * lerpT;
       r.y += (r.ty - r.y) * lerpT;
     }
   }
@@ -420,7 +432,7 @@
     if (mx !== 0) {
       player.facing = mx > 0 ? "right" : "left";
       player.animTimer += dt;
-      if (player.animTimer >= WALK_FRAME_TIME) { player.animTimer = 0; player.animFrame = 1 - player.animFrame; }
+      if (player.animTimer >= WALK_FRAME_TIME) { player.animTimer = 0; player.animFrame = (player.animFrame + 1) % 4; }
     } else {
       player.animTimer = 0;
     }
@@ -470,31 +482,45 @@
     ctx.beginPath();
     ctx.rect(p.x, p.y, p.w, H - p.y);
     ctx.clip();
+    // 아랫부분: 흙 타일 반복
     const cols = Math.ceil(p.w / TILE_PX) + 1;
     const rows = Math.ceil((H - p.y) / TILE_PX);
-    for (let c = 0; c < cols; c++) {
-      ctx.drawImage(TILE_TOP, p.x + c * TILE_PX, p.y, TILE_PX, TILE_PX);
-    }
     for (let row = 1; row < rows; row++) {
       for (let c = 0; c < cols; c++) {
-        ctx.drawImage(TILE_FILL, p.x + c * TILE_PX, p.y + row * TILE_PX, TILE_PX, TILE_PX);
+        ctx.drawImage(DIRT_IMG, p.x + c * TILE_PX, p.y + row * TILE_PX, TILE_PX, TILE_PX);
+      }
+    }
+    // 맨 윗줄: 잔디 스트립 (충분히 넓어서 발판 하나는 한 장으로 덮임)
+    if (GRASS_IMG.complete && GRASS_IMG.naturalWidth > 0) {
+      const gw = GRASS_IMG.naturalWidth;
+      let x = p.x;
+      while (x < p.x + p.w) {
+        const w = Math.min(gw, p.x + p.w - x);
+        ctx.drawImage(GRASS_IMG, 0, 0, w, 40, x, p.y, w, 40);
+        x += w;
       }
     }
     ctx.restore();
   }
 
-  function spriteFor(character, facing, moving, animFrame) {
+  function drawCharacter(x, y, character, facing, anim, animFrame) {
     const set = SPRITES[character || "boy"];
-    if (!moving) return set.front;
-    const dir = facing === "left" ? set.left : set.right;
-    return dir[animFrame];
-  }
-
-  function drawCharacter(x, y, character, facing, moving, animFrame) {
-    const spr = spriteFor(character, facing, moving, animFrame);
+    let spr;
+    if (anim === "walk") spr = set.walk[animFrame];
+    else spr = set[anim] || set.idle;
     if (!spr || !spr.complete || spr.naturalWidth === 0) return;
     const dw = spr.naturalWidth, dh = spr.naturalHeight;
-    ctx.drawImage(spr, x - dw / 2, y + PLAYER_H - dh, dw, dh);
+    const sideView = anim === "walk" || anim === "jump" || anim === "fall";
+    const drawY = y + PLAYER_H - dh;
+    if (sideView && facing === "left") {
+      ctx.save();
+      ctx.translate(x, 0);
+      ctx.scale(-1, 1);
+      ctx.drawImage(spr, -dw / 2, drawY, dw, dh);
+      ctx.restore();
+    } else {
+      ctx.drawImage(spr, x - dw / 2, drawY, dw, dh);
+    }
   }
 
   function render() {
@@ -517,12 +543,15 @@
     for (const p of platforms) drawTiledPlatform(p);
 
     // elevator
-    ctx.drawImage(ELEVATOR_IMG, elevator.x, elevator.y, elevator.w, elevator.h);
+    ctx.drawImage(ELEVATOR_IMG, elevator.x, elevator.y, elevator.w, elevator.h + 8);
 
-    // switch pad
-    ctx.globalAlpha = switchHeld ? 1 : 0.7;
-    ctx.drawImage(SWITCH_IMG, switchPad.x, switchPad.y - 6, switchPad.w, switchPad.h + 6);
-    ctx.globalAlpha = 1;
+    // switch pad (눌리면 이미지 교체)
+    const swImg = switchHeld ? SWITCH_ON_IMG : SWITCH_OFF_IMG;
+    if (swImg.complete && swImg.naturalWidth > 0) {
+      const swW = 56;
+      const swH = swW * swImg.naturalHeight / swImg.naturalWidth;
+      ctx.drawImage(swImg, switchPad.x + switchPad.w / 2 - swW / 2, platforms[1].y - swH + 4, swW, swH);
+    }
 
     // flag / goal
     const flagH = 130, flagW = flagH * (FLAG_IMG.naturalWidth / FLAG_IMG.naturalHeight || 0.78);
@@ -531,10 +560,10 @@
     // remote players
     for (const id in remotePlayers) {
       const r = remotePlayers[id];
-      drawCharacter(r.x, r.y, r.character, r.facing, r.moving, r.animFrame);
+      drawCharacter(r.x, r.y, r.character, r.facing, gameWon ? "victory" : r.anim, r.animFrame);
     }
     // local player
-    drawCharacter(player.x, player.y, player.character, player.facing, player.vx !== 0, player.animFrame);
+    drawCharacter(player.x, player.y, player.character, player.facing, localAnim(), player.animFrame);
   }
 
   refreshPickerUI();

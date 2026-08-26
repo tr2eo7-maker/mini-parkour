@@ -81,7 +81,8 @@ wss.on("connection", (ws) => {
 
     if (msg.type === "state" && typeof msg.x === "number") {
       state.x = msg.x; state.y = msg.y;
-      broadcast({ type: "state", id, x: state.x, y: state.y }, id);
+      state.facing = msg.facing; state.anim = msg.anim;
+      broadcast({ type: "state", id, x: state.x, y: state.y, facing: state.facing, anim: state.anim }, id);
       return;
     }
 
